@@ -1,0 +1,4 @@
+# Local runtime preferences (affection, window position, etc.)
+settings.json
+*.log
+*.tmp
