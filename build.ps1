@@ -11,7 +11,7 @@ $spriteNames = @(
     "idle.png","idle_blink.png","thinking.png","coding.png","searching.png",
     "hissing.png","happy.png","sleepy.png","dragged.png",
     "shy.png","eating.png","startled.png","dizzy.png",
-    "stretch.png","walk1.png","walk2.png","full.png"
+    "stretch.png","walk_r1.png","walk_r2.png","walk_l1.png","walk_l2.png","full.png"
 )
 
 $resArgs = @()

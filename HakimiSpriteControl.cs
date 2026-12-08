@@ -116,7 +116,7 @@ namespace HakimiPet
             {
                 if (_action != ActionOverlay.Walking) return 1.0;
                 double s = Math.Abs(Math.Sin(_walkPhase * Math.PI));
-                return 0.35 + 1.35 * s;
+                return 0.78 + 0.34 * s;
             }
         }
 
@@ -213,7 +213,7 @@ namespace HakimiPet
                 "idle", "idle_blink", "thinking", "coding", "searching",
                 "hissing", "happy", "sleepy", "dragged",
                 "shy", "eating", "startled", "dizzy",
-                "stretch", "walk1", "walk2", "full"
+                "stretch", "walk_r1", "walk_r2", "walk_l1", "walk_l2", "full"
             };
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
 
@@ -278,7 +278,7 @@ namespace HakimiPet
             }
 
             bool blinkSwap = (_currentKey == "idle" && key == "idle_blink") || (_currentKey == "idle_blink" && key == "idle");
-            bool walkSwap = (_action == ActionOverlay.Walking) && (key == "walk1" || key == "walk2" || key == "idle");
+            bool walkSwap = (_action == ActionOverlay.Walking) && key.StartsWith("walk_", StringComparison.Ordinal);
 
             if (instant || blinkSwap || walkSwap || _mainImage.Source == null)
             {
@@ -384,7 +384,7 @@ namespace HakimiPet
             if (walking)
             {
                 _walkDir = (directionSign < 0) ? -1.0 : 1.0;
-                _leanTarget = _walkDir * 5.2;
+                _leanTarget = 0.0;
                 if (_action == ActionOverlay.None || _action == ActionOverlay.Walking)
                 {
                     if (_action != ActionOverlay.Walking)
@@ -651,19 +651,18 @@ namespace HakimiPet
             }
             else if (_action == ActionOverlay.Walking)
             {
-                // Lively anime bouncy trot: push-off stretch in air, soft cushion squash on footfall!
+                // Natural gentle stride bob for true side-view walk sprites
                 double stepBounce = Math.Abs(Math.Sin(_walkPhase * Math.PI));
-                ty += -Math.Pow(stepBounce, 0.82) * 14.5;
-                sx = 1.0 + (1.0 - stepBounce) * 0.06 - stepBounce * 0.03;
-                sy = 1.0 - (1.0 - stepBounce) * 0.055 + stepBounce * 0.045;
-                rot += Math.Sin(_walkPhase * Math.PI) * 5.2;
+                ty += -stepBounce * 4.0;
+                sx = 1.0 + (1.0 - stepBounce) * 0.018;
+                sy = 1.0 - (1.0 - stepBounce) * 0.015;
+                rot += Math.Sin(_walkPhase * Math.PI) * 1.4;
 
                 int stepIdx = (int)_walkPhase;
                 if (stepIdx != _lastWalkStepIndex)
                 {
                     _lastWalkStepIndex = stepIdx;
-                    // Puff tiny cute dust behind trailing foot on each step!
-                    double dustX = (_walkDir > 0) ? 94 : 138;
+                    double dustX = (_walkDir > 0) ? 78 : 154;
                     EmitParticle(ParticleKind.FootDust, dustX, 206, -_walkDir * (24 + _rng.Next(0, 18)), -16 - _rng.Next(0, 12), 25, 0.55);
                 }
             }
@@ -744,8 +743,8 @@ namespace HakimiPet
                 }
             }
 
-            // Subtle forward lean during walking (gentle, never extreme)
-            double skewTarget = (_action == ActionOverlay.Walking) ? (-_walkDir * 1.6) : 0.0;
+            // Side-view sprites already have natural forward posture; no skew needed
+            double skewTarget = 0.0;
             _skewCurrent += (skewTarget - _skewCurrent) * Math.Min(1.0, dt * 11.0);
 
             if (_peekEdge != PeekEdge.None && !_isDragging)
@@ -850,13 +849,9 @@ namespace HakimiPet
                 case ActionOverlay.CuriousLook:
                     return "searching";
                 case ActionOverlay.Walking:
-                    _walkPhase += dt * 4.2;
-                    // Use direction-biased stride cycle: walk1/walk2 alternating with idle passing feel
-                    int phase4 = ((int)(_walkPhase * 2.0)) % 4;
-                    if (_walkDir > 0)
-                        return (phase4 == 0) ? "walk1" : ((phase4 == 2) ? "walk2" : "idle");
-                    else
-                        return (phase4 == 0) ? "walk2" : ((phase4 == 2) ? "walk1" : "idle");
+                    _walkPhase += dt * 4.8;
+                    int frameIdx = (((int)_walkPhase) % 2) + 1;
+                    return (_walkDir > 0) ? ("walk_r" + frameIdx) : ("walk_l" + frameIdx);
             }
 
             switch (_mood)

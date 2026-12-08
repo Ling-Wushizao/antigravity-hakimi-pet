@@ -119,7 +119,14 @@ namespace HakimiPet
         private DateTime _sessionStartUtc = DateTime.UtcNow;
         private DateTime _nextStretchReminderUtc = DateTime.UtcNow.AddMinutes(50);
 
-        // AGY window border peeking state
+        private enum WorkAccompanyMode
+        {
+            StayAndWork,
+            PeekBorder,
+            WanderBriefly
+        }
+
+        // AGY window border peeking & random accompany state
         private bool _inPeekSession = false;
         private bool _returningFromPeek = false;
         private double _prePeekLeft = -1;
@@ -128,6 +135,14 @@ namespace HakimiPet
         private DateTime _agyRectSampleUtc = DateTime.MinValue;
         private bool _hasAgyRect = false;
         private Rect _cachedAgyRect;
+        private bool _wasWorkingTurn = false;
+        private WorkAccompanyMode _currentTurnMode = WorkAccompanyMode.StayAndWork;
+        private bool _peekDismissedThisTurn = false;
+        private DateTime _peekSuppressedUntilUtc = DateTime.MinValue;
+        private DateTime _workTurnStartUtc = DateTime.MinValue;
+        private bool _midTurnPeekChecked = false;
+        private double _peekAnchorRatio = 0.72;
+        private int _peekEdgeRoll = 0;
 
         // Context menu items
         private MenuItem _miSyncInfo;
@@ -273,50 +288,59 @@ namespace HakimiPet
         {
             ContextMenu menu = new ContextMenu();
 
-            _miSyncInfo = new MenuItem { Header = "同步状态: 初始化中...", IsEnabled = false };
-            menu.Items.Add(_miSyncInfo);
-
+            // 1. Top read-only status
             _miAffectionInfo = new MenuItem { Header = "", IsEnabled = false };
             menu.Items.Add(_miAffectionInfo);
 
+            _miSyncInfo = new MenuItem { Header = "同步状态: 初始化中...", IsEnabled = false };
+            menu.Items.Add(_miSyncInfo);
+
             menu.Items.Add(new Separator());
 
-            MenuItem miFocusAgy = new MenuItem { Header = "切回 Antigravity 窗口" };
-            miFocusAgy.Click += delegate { FocusAntigravityWindow(); };
-            menu.Items.Add(miFocusAgy);
+            // 2. Play with Hakimi
+            MenuItem miPlay = new MenuItem { Header = "和猫猫玩" };
 
-            MenuItem miPet = new MenuItem { Header = "摸摸头 (呼噜蹭蹭~)" };
+            MenuItem miPet = new MenuItem { Header = "摸摸头 (顺毛)" };
             miPet.Click += delegate { DoHeadPat(false); };
-            menu.Items.Add(miPet);
+            miPlay.Items.Add(miPet);
 
-            MenuItem miFeed = new MenuItem { Header = "投喂小鱼饼干 (滚轮也可喂)" };
+            MenuItem miFeed = new MenuItem { Header = "投喂小鱼饼干 (滚轮)" };
             miFeed.Click += delegate { DoFeedSnack(); };
-            menu.Items.Add(miFeed);
+            miPlay.Items.Add(miFeed);
 
-            MenuItem miSpin = new MenuItem { Header = "开心转圈跳 (双击也可触发)" };
+            MenuItem miSpin = new MenuItem { Header = "开心转圈跳 (双击)" };
             miSpin.Click += delegate { DoSpinJump(); };
-            menu.Items.Add(miSpin);
+            miPlay.Items.Add(miSpin);
 
-            _miChaseMode = new MenuItem { Header = "逗猫模式 (追着鼠标跑)", IsCheckable = true, IsChecked = false };
+            MenuItem miWalk = new MenuItem { Header = "出来散步巡逻" };
+            miWalk.Click += delegate { StartPatrolWalkNow(); };
+            miPlay.Items.Add(miWalk);
+
+            _miChaseMode = new MenuItem { Header = "逗猫模式 (追鼠标)", IsCheckable = true, IsChecked = false };
             _miChaseMode.Click += delegate
             {
                 _chaseMouseMode = _miChaseMode.IsChecked;
                 if (!_chaseMouseMode) _pet.SetWalking(false, 1);
                 ShowSpeech(_chaseMouseMode ? "喵呜！逗猫棒在哪里？本喵来抓啦！" : "呼~ 不追啦，歇会儿喵~", 3.2);
             };
-            menu.Items.Add(_miChaseMode);
+            miPlay.Items.Add(_miChaseMode);
 
-            MenuItem miWalk = new MenuItem { Header = "出来散步巡逻一下" };
-            miWalk.Click += delegate { StartPatrolWalkNow(); };
-            menu.Items.Add(miWalk);
-
-            MenuItem miHiss = new MenuItem { Header = "戳一下让它哈气！" };
-            miHiss.Click += delegate { TriggerHiss("哈——！别戳本喵啦！！", 4.0); };
-            menu.Items.Add(miHiss);
-
-            MenuItem miDemo = new MenuItem { Header = "表情与状态表演" };
-            AddDemoItem(miDemo, "从 AGY 边框后方探头偷瞄", delegate
+            MenuItem miHiss = new MenuItem { Header = "戳一下惹她哈气 (💔-2)" };
+            miHiss.Click += delegate
             {
+                ChangeAffection(-2, false, true);
+                TriggerHiss("哈——！别戳本喵啦！！ (💔-2)", 4.0);
+            };
+            miPlay.Items.Add(miHiss);
+
+            miPlay.Items.Add(new Separator());
+
+            MenuItem miDemo = new MenuItem { Header = "表情演示" };
+            AddDemoItem(miDemo, "从 AGY 边框探头偷瞄", delegate
+            {
+                _peekAnchorRatio = 0.24 + _rng.NextDouble() * 0.54;
+                _peekEdgeRoll = _rng.Next(100);
+                _peekDismissedThisTurn = false;
                 _demoPeekUntilUtc = DateTime.UtcNow.AddSeconds(7.5);
                 ShowSpeech("嘘…偷偷从边框后面探头看主人喵~", 4.0);
             });
@@ -325,41 +349,44 @@ namespace HakimiPet
             AddDemoItem(miDemo, "敲键盘写代码", delegate { _manualMood = PetMood.Coding; _manualOverrideUntilUtc = DateTime.UtcNow.AddSeconds(5.0); ShowSpeech("啪嗒啪嗒！全速敲代码中喵~", 4.5); });
             AddDemoItem(miDemo, "掏放大镜找 Bug", delegate { _manualMood = PetMood.Searching; _manualOverrideUntilUtc = DateTime.UtcNow.AddSeconds(5.0); ShowSpeech("让我用四角星放大镜瞧瞧喵~", 4.5); });
             AddDemoItem(miDemo, "蜷起来打个盹", delegate { _manualMood = PetMood.Sleepy; _manualOverrideUntilUtc = DateTime.UtcNow.AddSeconds(8.0); ShowSpeech("呼呼…先眯一会儿，摸我就醒哦 Zzz", 4.5); });
-            menu.Items.Add(miDemo);
+            miPlay.Items.Add(miDemo);
 
-            menu.Items.Add(new Separator());
+            menu.Items.Add(miPlay);
 
-            MenuItem miScale = new MenuItem { Header = "桌宠大小" };
-            AddDemoItem(miScale, "小 (80%)", delegate { SetPetScale(0.8); });
-            AddDemoItem(miScale, "中 (100%)", delegate { SetPetScale(1.0); });
-            AddDemoItem(miScale, "大 (125%)", delegate { SetPetScale(1.25); });
-            menu.Items.Add(miScale);
+            // 3. Antigravity Sync
+            MenuItem miAgy = new MenuItem { Header = "Antigravity 联动" };
 
-            _miAllowPatrol = new MenuItem { Header = "允许待机时桌面散步", IsCheckable = true, IsChecked = _settings.AllowPatrol };
-            _miAllowPatrol.Click += delegate
-            {
-                _settings.AllowPatrol = _miAllowPatrol.IsChecked;
-                if (!_settings.AllowPatrol) StopPatrol();
-                _settings.Save();
-            };
-            menu.Items.Add(_miAllowPatrol);
+            MenuItem miFocusAgy = new MenuItem { Header = "切回 Antigravity 窗口" };
+            miFocusAgy.Click += delegate { FocusAntigravityWindow(); };
+            miAgy.Items.Add(miFocusAgy);
 
-            _miPeekOnWork = new MenuItem { Header = "干活时从 AGY 边框后方探头", IsCheckable = true, IsChecked = _settings.PeekOnWork };
+            _miPeekOnWork = new MenuItem { Header = "干活时随机从 AGY 边框探头", IsCheckable = true, IsChecked = _settings.PeekOnWork };
             _miPeekOnWork.Click += delegate
             {
                 _settings.PeekOnWork = _miPeekOnWork.IsChecked;
                 if (!_settings.PeekOnWork) ExitPeekImmediate();
                 _settings.Save();
             };
-            menu.Items.Add(_miPeekOnWork);
+            miAgy.Items.Add(_miPeekOnWork);
 
-            _miFullscreenHide = new MenuItem { Header = "全屏游戏/视频时自动避让", IsCheckable = true, IsChecked = _settings.PauseOnFullscreen };
-            _miFullscreenHide.Click += delegate
+            _miExitWithAgy = new MenuItem { Header = "随 Antigravity 关闭自动退出", IsCheckable = true, IsChecked = _settings.ExitWithAntigravity };
+            _miExitWithAgy.Click += delegate
             {
-                _settings.PauseOnFullscreen = _miFullscreenHide.IsChecked;
+                _settings.ExitWithAntigravity = _miExitWithAgy.IsChecked;
                 _settings.Save();
             };
-            menu.Items.Add(_miFullscreenHide);
+            miAgy.Items.Add(_miExitWithAgy);
+
+            menu.Items.Add(miAgy);
+
+            // 4. Appearance & Preferences
+            MenuItem miPrefs = new MenuItem { Header = "外观与偏好" };
+
+            MenuItem miScale = new MenuItem { Header = "桌宠大小" };
+            AddDemoItem(miScale, "小 (80%)", delegate { SetPetScale(0.8); });
+            AddDemoItem(miScale, "中 (100%)", delegate { SetPetScale(1.0); });
+            AddDemoItem(miScale, "大 (125%)", delegate { SetPetScale(1.25); });
+            miPrefs.Items.Add(miScale);
 
             _miTopmost = new MenuItem { Header = "始终置顶", IsCheckable = true, IsChecked = _settings.Topmost };
             _miTopmost.Click += delegate
@@ -368,7 +395,7 @@ namespace HakimiPet
                 Topmost = _settings.Topmost;
                 _settings.Save();
             };
-            menu.Items.Add(_miTopmost);
+            miPrefs.Items.Add(_miTopmost);
 
             _miShowBubble = new MenuItem { Header = "显示状态气泡", IsCheckable = true, IsChecked = _settings.ShowBubble };
             _miShowBubble.Click += delegate
@@ -378,15 +405,42 @@ namespace HakimiPet
                 else ShowSpeech(_latestSnapshot.StatusMessage, 4.0);
                 _settings.Save();
             };
-            menu.Items.Add(_miShowBubble);
+            miPrefs.Items.Add(_miShowBubble);
 
-            _miExitWithAgy = new MenuItem { Header = "随 Antigravity 关闭自动退出", IsCheckable = true, IsChecked = _settings.ExitWithAntigravity };
-            _miExitWithAgy.Click += delegate
+            _miAllowPatrol = new MenuItem { Header = "允许待机时桌面散步", IsCheckable = true, IsChecked = _settings.AllowPatrol };
+            _miAllowPatrol.Click += delegate
             {
-                _settings.ExitWithAntigravity = _miExitWithAgy.IsChecked;
+                _settings.AllowPatrol = _miAllowPatrol.IsChecked;
+                if (!_settings.AllowPatrol) StopPatrol();
                 _settings.Save();
             };
-            menu.Items.Add(_miExitWithAgy);
+            miPrefs.Items.Add(_miAllowPatrol);
+
+            _miFullscreenHide = new MenuItem { Header = "全屏游戏/视频时自动避让", IsCheckable = true, IsChecked = _settings.PauseOnFullscreen };
+            _miFullscreenHide.Click += delegate
+            {
+                _settings.PauseOnFullscreen = _miFullscreenHide.IsChecked;
+                _settings.Save();
+            };
+            miPrefs.Items.Add(_miFullscreenHide);
+
+            miPrefs.Items.Add(new Separator());
+
+            MenuItem miResetPos = new MenuItem { Header = "回到屏幕右下角" };
+            miResetPos.Click += delegate
+            {
+                ExitPeekImmediate();
+                StopPatrol();
+                _isAirborne = false;
+                Rect wa = SystemParameters.WorkArea;
+                Left = wa.Right - Width - 16;
+                Top = GetGroundTop(wa);
+                SaveCurrentPosition();
+                ShowSpeech("回到右下角老位置啦喵~", 2.8);
+            };
+            miPrefs.Items.Add(miResetPos);
+
+            menu.Items.Add(miPrefs);
 
             menu.Items.Add(new Separator());
 
@@ -495,22 +549,57 @@ namespace HakimiPet
             _settings.Save();
         }
 
-        private void AddAffection(int delta, bool fed)
+        private int GetAffectionLevel()
         {
-            _settings.Affection += delta;
+            int a = _settings.Affection;
+            if (a >= 120) return 4;
+            if (a >= 60) return 3;
+            if (a >= 25) return 2;
+            return 1;
+        }
+
+        private static string GetAffectionTitle(int level)
+        {
+            switch (level)
+            {
+                case 4: return "灵魂共鸣猫娘";
+                case 3: return "贴心粘人精";
+                case 2: return "熟悉搭档";
+                default: return "戒备小猫";
+            }
+        }
+
+        private void ChangeAffection(int delta, bool fed, bool announceLevelChange)
+        {
+            int oldLv = GetAffectionLevel();
+            _settings.Affection = Math.Max(0, Math.Min(200, _settings.Affection + delta));
             if (fed) _settings.TotalSnacksFed++;
+            int newLv = GetAffectionLevel();
             UpdateAffectionMenuText();
             _settings.Save();
+
+            if (announceLevelChange && newLv != oldLv)
+            {
+                if (newLv > oldLv)
+                {
+                    _pet.TriggerSpinJump();
+                    ShowSpeech(string.Format("好感度升到 Lv.{0}「{1}」啦！解锁更多亲密互动喵~", newLv, GetAffectionTitle(newLv)), 4.8);
+                }
+                else
+                {
+                    ShowSpeech(string.Format("呜…好感度降回 Lv.{0}「{1}」了…要温柔对本喵嘛…", newLv, GetAffectionTitle(newLv)), 4.5);
+                }
+            }
         }
 
         private void UpdateAffectionMenuText()
         {
             if (_miAffectionInfo == null) return;
-            int level = 1 + (_settings.Affection / 30);
+            int level = GetAffectionLevel();
             int satPct = (int)Math.Round(_satiety);
             _miAffectionInfo.Header = string.Format(
-                "好感度: Lv.{0} (♥{1}) | 饱腹:{2}% | 累计投喂:{3}",
-                level, _settings.Affection, satPct, _settings.TotalSnacksFed);
+                "♥ Lv.{0} {1} (好感:{2} | 饱腹:{3}% | 投喂:{4})",
+                level, GetAffectionTitle(level), _settings.Affection, satPct, _settings.TotalSnacksFed);
         }
 
         private bool WakeIfSleeping()
@@ -531,16 +620,57 @@ namespace HakimiPet
         {
             if (WakeIfSleeping()) return;
             StopPatrol();
-            _pet.TriggerHeadPat(gentleRub);
-            AddAffection(gentleRub ? 1 : 2, false);
-            string[] lines = new string[]
+
+            int lv = GetAffectionLevel();
+            int oldLv = lv;
+            int gain = gentleRub ? 1 : 2;
+            ChangeAffection(gain, false, true);
+            bool leveled = (GetAffectionLevel() != oldLv);
+
+            if (lv == 1)
             {
-                "呼噜呼噜~ 摸耳朵好舒服喵~",
-                "蹭蹭主人手心~ 呆毛都开心翘起来啦！",
-                "最喜欢被主人顺毛了喵~",
-                "能量充满！随时帮主人干活喵！"
-            };
-            ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
+                _pet.TriggerShyPoke();
+                if (!leveled)
+                {
+                    string[] l1 = new string[]
+                    {
+                        "哼…别随便摸本喵头啦… (♥+" + gain + ")",
+                        "虽然还不算熟…但毛发给你顺一下也行… (♥+" + gain + ")"
+                    };
+                    ShowSpeech(l1[_rng.Next(l1.Length)], 3.0);
+                }
+            }
+            else if (lv == 2)
+            {
+                _pet.TriggerHeadPat(gentleRub);
+                if (!leveled)
+                {
+                    string[] l2 = new string[]
+                    {
+                        "呼噜呼噜~ 摸耳朵好舒服喵~ (♥+" + gain + ")",
+                        "能量充满！随时帮搭档干活喵！ (♥+" + gain + ")"
+                    };
+                    ShowSpeech(l2[_rng.Next(l2.Length)], 3.0);
+                }
+            }
+            else
+            {
+                _pet.TriggerHeadPat(gentleRub);
+                if (lv == 4 && !gentleRub && _rng.Next(100) < 30)
+                {
+                    _pet.TriggerSpinJump();
+                }
+                if (!leveled)
+                {
+                    string[] l34 = new string[]
+                    {
+                        "蹭蹭主人手心~ 呆毛都开心翘起来啦！(♥+" + gain + ")",
+                        "最喜欢贴着主人了喵~ 永远不分开！(♥+" + gain + ")",
+                        "呼噜呼噜~ 主人摸得本喵快融化啦~(♥+" + gain + ")"
+                    };
+                    ShowSpeech(l34[_rng.Next(l34.Length)], 3.2);
+                }
+            }
         }
 
         private void DoFeedSnack()
@@ -551,27 +681,41 @@ namespace HakimiPet
             if (_satiety >= 92.0)
             {
                 _pet.TriggerFullRefuse();
-                UpdateAffectionMenuText();
-                string[] fullLines = new string[]
+                int oldLv = GetAffectionLevel();
+                ChangeAffection(-1, false, true);
+                if (GetAffectionLevel() == oldLv)
                 {
-                    "嗝~ 小肚皮圆滚滚啦，实在吃不下啦喵！",
-                    "摆摆手~ 等本喵消化一会儿再喂嘛~",
-                    "已经吃得超饱啦，摸摸肚皮就好喵~"
-                };
-                ShowSpeech(fullLines[_rng.Next(fullLines.Length)], 3.4);
+                    string[] fullLines = new string[]
+                    {
+                        "嗝~ 都说吃撑啦还要硬塞… (💔-1)",
+                        "小肚皮要炸开啦！真的吃不下嘛~ (💔-1)"
+                    };
+                    ShowSpeech(fullLines[_rng.Next(fullLines.Length)], 3.4);
+                }
                 return;
             }
 
             _satiety = Math.Min(100.0, _satiety + 28.0);
             _pet.TriggerEatSnack();
-            AddAffection(3, true);
-            string[] lines = new string[]
+            int prevLv = GetAffectionLevel();
+            ChangeAffection(4, true, true);
+            if (GetAffectionLevel() == prevLv)
             {
-                "啊呜！小鱼饼干香香脆脆真好吃喵！！",
-                "嚼嚼嚼~ 腮帮子塞得满满的，幸福喵~",
-                string.Format("吃饱干活更有劲啦！（饱腹度 {0}%）", (int)Math.Round(_satiety))
-            };
-            ShowSpeech(lines[_rng.Next(lines.Length)], 3.4);
+                if (prevLv == 4 && _rng.Next(100) < 40)
+                {
+                    ShowSpeech(string.Format("主人亲手喂的星星鱼干最甜啦~ 爱你喵！(♥+4 | 饱腹 {0}%)", (int)Math.Round(_satiety)), 3.6);
+                }
+                else
+                {
+                    string[] lines = new string[]
+                    {
+                        "啊呜！小鱼饼干香香脆脆真好吃喵！！ (♥+4)",
+                        "嚼嚼嚼~ 腮帮子塞得满满的，幸福喵~ (♥+4)",
+                        string.Format("吃饱干活更有劲啦！(♥+4 | 饱腹 {0}%)", (int)Math.Round(_satiety))
+                    };
+                    ShowSpeech(lines[_rng.Next(lines.Length)], 3.4);
+                }
+            }
         }
 
         private void DoSpinJump()
@@ -579,14 +723,18 @@ namespace HakimiPet
             WakeIfSleeping();
             StopPatrol();
             _pet.TriggerSpinJump();
-            AddAffection(2, false);
-            string[] lines = new string[]
+            int oldLv = GetAffectionLevel();
+            ChangeAffection(2, false, true);
+            if (GetAffectionLevel() == oldLv)
             {
-                "嘿咻！哈基米华丽 360° 转圈圈~",
-                "芜湖！反重力起飞成功喵！！",
-                "哒哒！满分落地~"
-            };
-            ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
+                string[] lines = new string[]
+                {
+                    "嘿咻！哈基米华丽 360° 转圈圈~ (♥+2)",
+                    "芜湖！反重力起飞成功喵！！ (♥+2)",
+                    "哒哒！满分落地~ (♥+2)"
+                };
+                ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
+            }
         }
 
         private void TriggerHiss(string msg, double seconds)
@@ -672,8 +820,12 @@ namespace HakimiPet
         {
             _mouseDownPending = false;
             StopPatrol();
-            if (_inPeekSession || _pet.IsPeeking)
+            bool pulledFromPeek = (_inPeekSession || _pet.IsPeeking);
+            if (pulledFromPeek)
             {
+                _peekDismissedThisTurn = true;
+                _currentTurnMode = WorkAccompanyMode.StayAndWork;
+                _peekSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(35.0);
                 ExitPeekImmediate();
             }
             _isAirborne = false;
@@ -681,7 +833,7 @@ namespace HakimiPet
             _lastScreenX = Left;
             _lastScreenY = Top;
             _pet.SetDragging(true, 0);
-            ShowSpeech("诶？被长按拎起来啦喵！", 2.0);
+            ShowSpeech(pulledFromPeek ? "好嘛好嘛，那本喵乖乖待在这儿陪你~" : "诶？被长按拎起来啦喵！", 2.4);
         }
 
         private bool TryGetCursorDip(out double dipX, out double dipY)
@@ -789,13 +941,20 @@ namespace HakimiPet
             if (_shakeEnergy > 155)
             {
                 _pet.TriggerDizzy();
-                ShowSpeech("晕乎乎…满眼都是蚊香圈圈喵…", 3.2);
+                int oldLv = GetAffectionLevel();
+                ChangeAffection(-4, false, true);
+                if (GetAffectionLevel() == oldLv)
+                {
+                    ShowSpeech("晕乎乎…坏主人别这么甩本喵啦… (💔-4)", 3.2);
+                }
             }
             _shakeEnergy = 0;
         }
 
         private void HandleZoneClick(System.Windows.Point localPt)
         {
+            int lv = GetAffectionLevel();
+
             if (_inPeekSession && _pet.IsPeeking)
             {
                 if (_latestSnapshot.Mood == PetMood.Happy)
@@ -804,14 +963,23 @@ namespace HakimiPet
                     _pet.TriggerSpinJump();
                     return;
                 }
-                _pet.TriggerPeekSpotted();
-                string[] peekLines = new string[]
+                if (lv >= 3)
                 {
-                    "哇被发现啦！>///< 本喵只是在偷偷监工！",
-                    "嘘…别戳啦，马上就好喵~",
-                    "偷偷探头看主人有没有摸鱼喵~"
-                };
-                ShowSpeech(peekLines[_rng.Next(peekLines.Length)], 3.0);
+                    _pet.TriggerShyPoke();
+                    ChangeAffection(1, false, true);
+                    ShowSpeech("被主人抓住偷看啦~ 那本喵就光明正大陪着你！(♥+1)", 3.2);
+                }
+                else
+                {
+                    _pet.TriggerPeekSpotted();
+                    string[] peekLines = new string[]
+                    {
+                        "哇被发现啦！>///< 本喵只是在偷偷监工！",
+                        "嘘…别戳啦，马上就好喵~",
+                        "偷偷探头看主人有没有摸鱼喵~"
+                    };
+                    ShowSpeech(peekLines[_rng.Next(peekLines.Length)], 3.0);
+                }
                 return;
             }
 
@@ -830,10 +998,25 @@ namespace HakimiPet
             else _rapidClickCount = 1;
             _lastClickUtc = now;
 
-            if (_rapidClickCount >= 5)
+            int hissLimit = (lv == 1) ? 3 : 5;
+            if (_rapidClickCount >= hissLimit)
             {
                 _rapidClickCount = 0;
-                TriggerHiss("哈——！戳太快了超雄警告！！", 3.8);
+                if (lv >= 4)
+                {
+                    _pet.TriggerShyPoke();
+                    ShowSpeech("好啦好啦别戳了，本喵举白旗投降~", 3.2);
+                }
+                else
+                {
+                    int penalty = (lv == 1) ? -5 : -4;
+                    int oldLv = lv;
+                    ChangeAffection(penalty, false, true);
+                    string hissMsg = (lv == 1)
+                        ? "哈——！跟你不熟别乱戳！！ (💔-5)"
+                        : "哈——！戳太快了超雄警告！！ (💔-4)";
+                    TriggerHiss(GetAffectionLevel() == oldLv ? hissMsg : "哈——！", 3.8);
+                }
                 return;
             }
 
@@ -849,25 +1032,38 @@ namespace HakimiPet
             else if (localPt.Y < bodyBottom)
             {
                 _pet.TriggerShyPoke();
-                AddAffection(1, false);
+                ChangeAffection(1, false, true);
                 string[] lines = new string[]
                 {
-                    "唔姆…别戳脸蛋啦，本喵会害羞的喵…",
-                    "脸都红成苹果啦 >///<",
-                    "泡泡袖软乎乎的，不许乱捏哦~"
+                    "唔姆…别戳脸蛋啦，本喵会害羞的喵… (♥+1)",
+                    "脸都红成苹果啦 >///< (♥+1)",
+                    "泡泡袖软乎乎的，只给摸一下哦~ (♥+1)"
                 };
                 ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
             }
             else
             {
-                _pet.TriggerTailStartle();
-                string[] lines = new string[]
+                if (lv >= 3)
                 {
-                    "哇呀！！不许偷袭本喵尾巴喵！！",
-                    "喵呜！尾巴毛都吓得炸起来啦！！",
-                    "小脚丫怕痒！吓得本喵蹦三尺高！"
-                };
-                ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
+                    _pet.TriggerShyPoke();
+                    ChangeAffection(1, false, true);
+                    ShowSpeech("讨厌啦~ 尾巴只准主人碰一下下哦 (♥+1)", 3.0);
+                }
+                else
+                {
+                    _pet.TriggerTailStartle();
+                    int oldLv = lv;
+                    ChangeAffection(-2, false, true);
+                    if (GetAffectionLevel() == oldLv)
+                    {
+                        string[] lines = new string[]
+                        {
+                            "哇呀！！不许偷袭本喵尾巴喵！！ (💔-2)",
+                            "喵呜！尾巴毛都吓得炸起来啦！！ (💔-2)"
+                        };
+                        ShowSpeech(lines[_rng.Next(lines.Length)], 3.0);
+                    }
+                }
             }
         }
 
@@ -925,14 +1121,20 @@ namespace HakimiPet
                 DateTime now = DateTime.UtcNow;
                 if (now > _manualOverrideUntilUtc)
                 {
-                    // Completion event with task title!
+                    // Completion event with task title + affection bonus!
                     if (snap.CompletionSerial != _lastCompletionSerial)
                     {
                         _lastCompletionSerial = snap.CompletionSerial;
-                        string doneMsg = string.IsNullOrEmpty(snap.TaskTitle)
-                            ? "搞定啦！点本喵切回窗口查看结果~"
-                            : string.Format("「{0}」搞定啦！点本喵查看~", snap.TaskTitle);
-                        ShowSpeech(doneMsg, 6.5);
+                        int oldLv = GetAffectionLevel();
+                        ChangeAffection(1, false, true);
+                        if (GetAffectionLevel() == oldLv)
+                        {
+                            string suffix = (oldLv >= 3) ? "辛苦啦主人~ 点本喵查看 (♥+1)" : "点本喵查看~ (♥+1)";
+                            string doneMsg = string.IsNullOrEmpty(snap.TaskTitle)
+                                ? ("搞定啦！" + suffix)
+                                : string.Format("「{0}」搞定啦！{1}", snap.TaskTitle, suffix);
+                            ShowSpeech(doneMsg, 6.5);
+                        }
                     }
                     else if (snap.ErrorSerial != _lastErrorSerial)
                     {
@@ -1143,9 +1345,68 @@ namespace HakimiPet
             if (_isDragging || _isAirborne || _chaseMouseMode) return;
 
             bool isWorkingMood = (mood == PetMood.Thinking || mood == PetMood.Coding || mood == PetMood.RunningCommand || mood == PetMood.Searching || mood == PetMood.Worried);
-            bool keepForCelebrate = (_inPeekSession && mood == PetMood.Happy);
             bool demoActive = now < _demoPeekUntilUtc;
-            bool wantPeek = demoActive || (_settings.PeekOnWork && (isWorkingMood || keepForCelebrate));
+
+            // Detect new working turn -> randomly roll accompany behavior based on affection level!
+            if (isWorkingMood && !_wasWorkingTurn)
+            {
+                _wasWorkingTurn = true;
+                _peekDismissedThisTurn = false;
+                _midTurnPeekChecked = false;
+                _workTurnStartUtc = now;
+
+                if (_settings.PeekOnWork && now >= _peekSuppressedUntilUtc)
+                {
+                    int lv = GetAffectionLevel();
+                    int peekChance = (lv == 1) ? 20 : ((lv == 2) ? 40 : ((lv == 3) ? 50 : 55));
+                    int roll = _rng.Next(100);
+                    if (roll < peekChance)
+                    {
+                        _currentTurnMode = WorkAccompanyMode.PeekBorder;
+                        _peekAnchorRatio = 0.24 + _rng.NextDouble() * 0.54;
+                        _peekEdgeRoll = _rng.Next(100);
+                    }
+                    else if (roll < peekChance + 15)
+                    {
+                        _currentTurnMode = WorkAccompanyMode.WanderBriefly;
+                        StartPatrolWalkNow();
+                        _currentTurnMode = WorkAccompanyMode.StayAndWork;
+                    }
+                    else
+                    {
+                        _currentTurnMode = WorkAccompanyMode.StayAndWork;
+                    }
+                }
+                else
+                {
+                    _currentTurnMode = WorkAccompanyMode.StayAndWork;
+                }
+            }
+            else if (!isWorkingMood && mood != PetMood.Happy)
+            {
+                _wasWorkingTurn = false;
+                _peekDismissedThisTurn = false;
+                _currentTurnMode = WorkAccompanyMode.StayAndWork;
+            }
+
+            // Long-task surprise: if staying put > 18s on a long task, 30% chance to sneak a mid-turn peek
+            if (isWorkingMood && _currentTurnMode == WorkAccompanyMode.StayAndWork && !_midTurnPeekChecked &&
+                !_peekDismissedThisTurn && _settings.PeekOnWork && now >= _peekSuppressedUntilUtc &&
+                (now - _workTurnStartUtc).TotalSeconds >= 18.0)
+            {
+                _midTurnPeekChecked = true;
+                if (_rng.Next(100) < 30)
+                {
+                    _currentTurnMode = WorkAccompanyMode.PeekBorder;
+                    _peekAnchorRatio = 0.24 + _rng.NextDouble() * 0.54;
+                    _peekEdgeRoll = _rng.Next(100);
+                }
+            }
+
+            bool keepForCelebrate = (_inPeekSession && mood == PetMood.Happy);
+            bool autoPeekAllowed = _settings.PeekOnWork && !_peekDismissedThisTurn && now >= _peekSuppressedUntilUtc &&
+                                   ((isWorkingMood && _currentTurnMode == WorkAccompanyMode.PeekBorder) || keepForCelebrate);
+            bool wantPeek = demoActive || autoPeekAllowed;
 
             if (wantPeek)
             {
@@ -1181,42 +1442,43 @@ namespace HakimiPet
                 if (_hasAgyRect)
                 {
                     Rect agy = _cachedAgyRect;
-                    if (agy.Top - wa.Top >= 68 * scale)
+                    bool canTop = (agy.Top - wa.Top >= 68 * scale);
+                    bool canRight = (wa.Right - agy.Right >= 75 * scale);
+                    bool canLeft = (agy.Left - wa.Left >= 75 * scale);
+
+                    // Pick available edge with mild randomness so it doesn't always stick to the exact same spot
+                    if (canTop && (!canRight && !canLeft || _peekEdgeRoll < 65))
                     {
-                        // Peek up from behind AGY top border!
                         edge = PeekEdge.Top;
-                        double anchorX = agy.Left + agy.Width * 0.74 - 140 * scale;
+                        double anchorX = agy.Left + agy.Width * _peekAnchorRatio - 140 * scale;
                         targetLeft = Math.Max(wa.Left, Math.Min(wa.Right - Width, anchorX));
-                        // Align HakimiSpriteControl's borderY (52 + 172 = 224) exactly onto agy.Top
                         targetTop = agy.Top - 224.0 * scale;
                     }
-                    else if (wa.Right - agy.Right >= 75 * scale)
+                    else if (canRight && (!canLeft || _peekEdgeRoll < 85))
                     {
-                        // Peek out from behind AGY right border!
                         edge = PeekEdge.Right;
-                        // Align borderX (20 + 62 = 82) onto agy.Right
                         targetLeft = agy.Right - 82.0 * scale;
-                        targetTop = Math.Max(wa.Top, Math.Min(wa.Bottom - Height, agy.Top + agy.Height * 0.25));
+                        double ratioY = 0.18 + (_peekAnchorRatio - 0.24) * 0.7;
+                        targetTop = Math.Max(wa.Top, Math.Min(wa.Bottom - Height, agy.Top + agy.Height * ratioY));
                     }
-                    else if (agy.Left - wa.Left >= 75 * scale)
+                    else if (canLeft)
                     {
-                        // Peek out from behind AGY left border!
                         edge = PeekEdge.Left;
-                        // Align borderX (20 + 178 = 198) onto agy.Left
                         targetLeft = agy.Left - 198.0 * scale;
-                        targetTop = Math.Max(wa.Top, Math.Min(wa.Bottom - Height, agy.Top + agy.Height * 0.25));
+                        double ratioY = 0.18 + (_peekAnchorRatio - 0.24) * 0.7;
+                        targetTop = Math.Max(wa.Top, Math.Min(wa.Bottom - Height, agy.Top + agy.Height * ratioY));
                     }
                     else
                     {
                         // AGY is maximized: sneakily peek inward from the right edge of the screen!
                         edge = PeekEdge.Left;
                         targetLeft = wa.Right - 198.0 * scale;
-                        targetTop = Math.Max(wa.Top + 40, Math.Min(wa.Bottom - Height - 20, wa.Top + wa.Height * 0.30));
+                        double ratioY = 0.22 + (_peekAnchorRatio - 0.24) * 0.75;
+                        targetTop = Math.Max(wa.Top + 40, Math.Min(wa.Bottom - Height - 20, wa.Top + wa.Height * ratioY));
                     }
                 }
                 else
                 {
-                    // Demo fallback if AGY window is minimized
                     edge = PeekEdge.Left;
                     targetLeft = wa.Right - 198.0 * scale;
                     targetTop = wa.Top + wa.Height * 0.30;
@@ -1226,13 +1488,12 @@ namespace HakimiPet
                 Top = targetTop;
                 _pet.SetPeekMode(edge, true);
 
-                // Keep speech bubble visible on-screen even if Top < wa.Top when peeking from AGY top border
                 double bubbleY = (Top < wa.Top) ? Math.Min(90.0, (wa.Top - Top) / scale + 6.0) : 6.0;
                 Canvas.SetTop(_bubbleBorder, bubbleY);
 
-                // Sneaky reflex: if cursor gets close to her while peeking (and not holding), she shyly ducks back!
+                // Lv.1/Lv.2 duck shyly when cursor approaches; Lv.3/Lv.4 trust the user and stay peeking!
                 double cxDip, cyDip;
-                if (!_mouseDownPending && TryGetCursorDip(out cxDip, out cyDip))
+                if (GetAffectionLevel() <= 2 && !_mouseDownPending && TryGetCursorDip(out cxDip, out cyDip))
                 {
                     double headX = Left + 140.0 * scale;
                     double headY = Top + 140.0 * scale;
